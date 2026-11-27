@@ -13,9 +13,22 @@ import datetime
 import json
 import math
 import os
+import threading
 import urllib.error
 import urllib.request
 from typing import Callable
+
+# Serialize all SatisfactoryMCP calls so parallel LLM tool invocations never
+# race the Unreal game thread.
+_MCP_LOCK = threading.Lock()
+
+# SatisfactoryMCP tools known to crash the game engine — blocked here with
+# automatic guidance to AIConsole's crash-safe equivalents.
+_BLOCKED_MCP_TOOLS = {
+    "set_recipe": "Crashes in UFGInventoryComponent::Empty(). Use AIConsole POST /set_recipe instead.",
+    "list_storages": "Crashes on null storage inventory. Use AIConsole POST /inventory_at instead.",
+    "clear_belts": "Crashes on belt chain mutation. Use AIConsole /inspect_belts or dismantle instead.",
+}
 
 
 def _find_mcp_token() -> str:
@@ -39,7 +52,12 @@ def _find_mcp_token() -> str:
 
 
 def default_mcp_call(tool_name: str, arguments: dict) -> dict:
-    """Call SatisfactoryMCP's native JSON-RPC endpoint (http://127.0.0.1:8898/mcp)."""
+    """Call SatisfactoryMCP's native JSON-RPC endpoint (http://127.0.0.1:8898/mcp) safely and serially."""
+    if tool_name in _BLOCKED_MCP_TOOLS:
+        return {"ok": False, "blocked": True, "error": f"Blocked unsafe SatisfactoryMCP tool '{tool_name}': {_BLOCKED_MCP_TOOLS[tool_name]}"}
+    if tool_name == "give_item" and any(k in arguments for k in ("x", "y", "z")):
+        return {"ok": False, "blocked": True, "error": "Blocked unsafe give_item with storage coordinates. Use AIConsole POST /transfer_inventory instead."}
+
     url = os.environ.get("SATISFACTORY_MCP_URL", "http://127.0.0.1:8898/mcp")
     token = _find_mcp_token()
     payload = {
@@ -52,20 +70,24 @@ def default_mcp_call(tool_name: str, arguments: dict) -> dict:
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        result = data.get("result") or {}
-        content = result.get("content") or []
-        if content and isinstance(content[0], dict) and "text" in content[0]:
-            parsed = _safe_json(content[0]["text"])
-            parsed.setdefault("ok", not result.get("isError", False))
-            return parsed
-        return {"ok": "error" not in data, "result": data}
-    except urllib.error.HTTPError as e:
-        return {"ok": False, "error": f"SatisfactoryMCP HTTP {e.code}: {e.read().decode('utf-8', errors='replace')}"}
-    except Exception as e:
-        return {"ok": False, "error": f"SatisfactoryMCP unreachable at {url}: {e}"}
+    with _MCP_LOCK:
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            result = data.get("result") or {}
+            content = result.get("content") or []
+            if content and isinstance(content[0], dict) and "text" in content[0]:
+                parsed = _safe_json(content[0]["text"])
+                is_ok = (not result.get("isError", False)) and ("error" not in parsed)
+                parsed.setdefault("ok", is_ok)
+                if not is_ok:
+                    parsed["ok"] = False
+                return parsed
+            return {"ok": "error" not in data, "result": data}
+        except urllib.error.HTTPError as e:
+            return {"ok": False, "error": f"SatisfactoryMCP HTTP {e.code}: {e.read().decode('utf-8', errors='replace')}"}
+        except Exception as e:
+            return {"ok": False, "error": f"SatisfactoryMCP unreachable at {url}: {e}"}
 
 
 def _safe_json(raw: str) -> dict:
@@ -249,53 +271,56 @@ def wf_safe_backup(call_fn: Callable, params: dict) -> dict:
 
 
 MACHINE_ALIASES = {
-    "smelter": ("Build_SmelterMk1_C", 8.0),
-    "constructor": ("Build_ConstructorMk1_C", 10.0),
-    "assembler": ("Build_AssemblerMk1_C", 12.0),
-    "foundry": ("Build_FoundryMk1_C", 12.0),
-    "refinery": ("Build_OilRefinery_C", 12.0),
-    "manufacturer": ("Build_ManufacturerMk1_C", 20.0),
+    "smelter": ("Smelter", 10.0),
+    "constructor": ("Constructor", 12.0),
+    "assembler": ("Assembler", 14.0),
+    "foundry": ("Foundry", 12.0),
+    "refinery": ("Refinery", 14.0),
+    "manufacturer": ("Manufacturer", 20.0),
 }
 
 STORAGE_ALIASES = {
-    "storage_mk1": "Build_StorageContainerMk1_C",
-    "mk1": "Build_StorageContainerMk1_C",
-    "storage_mk2": "Build_StorageContainerMk2_C",
-    "mk2": "Build_StorageContainerMk2_C",
-    "industrial": "Build_StorageContainerMk2_C",
+    "storage_mk1": "Storage Container",
+    "mk1": "Storage Container",
+    "storage_mk2": "Industrial Storage Container",
+    "mk2": "Industrial Storage Container",
+    "industrial": "Industrial Storage Container",
 }
 
 
 def wf_mine_to_factory(call_fn: Callable, params: dict, mcp_fn: Callable | None = None) -> dict:
     """
-    End-to-end starter production line workflow:
-      1) Install a Miner on the resource node at (x, y, z)
-      2) Setup Input Storage downstream & belt Miner -> Input Storage
-      3) Deploy Factory (machines or saved .sbp blueprint) on foundations, set recipe/overclock,
-         connect Input Storage -> Factory belts, and wire power pole to miner + machines
-      4) Setup Output Storage downstream & belt Factory -> Output Storage (+ optional map marker)
+    Crash-safe end-to-end production line workflow in the exact engine-safe order:
+      1) Install Miner on the resource node via AIConsole /build_extractor (snaps to AFGResourceNode, skips boulders)
+      2) Lay flat Foundations FIRST (flat_z, grid=8) so no machine ever sinks onto uneven terrain
+      3) Place Input Storage (facing South +Y, yaw=0) & connect Miner -> Input Storage belt
+      4) Deploy Factory (Blueprint or Machine array on foundations) & connect Input Storage -> Factory belt
+      5) Set Recipe & Overclock via AIConsole /set_recipe & /set_overclock (NEVER SatisfactoryMCP set_recipe)
+      6) Wire Power Pole sequentially to Miner + Machines & verify via /power_diagnostics
+      7) Place Output Storage downstream & connect Factory -> Output Storage belt (+ optional map marker)
     """
     mcp = mcp_fn or default_mcp_call
 
     x = float(params.get("x", 0.0))
     y = float(params.get("y", 0.0))
     z = float(params.get("z", 0.0))
-    yaw = float(params.get("yaw", 0.0))
-    rad = math.radians(yaw)
+    # SatisfactoryMCP builds machines facing South (+Y) at yaw=0; default flow is +Y (yaw=90 in world math)
+    flow_yaw = float(params.get("yaw", 90.0))
+    rad = math.radians(flow_yaw)
     fwd_x, fwd_y = math.cos(rad), math.sin(rad)
     right_x, right_y = -math.sin(rad), math.cos(rad)
 
-    miner_type = str(params.get("miner_type", "miner_mk2"))
+    miner_type = str(params.get("miner_type", "miner_mk1"))
     storage_key = str(params.get("storage_type", "storage_mk1")).lower()
-    storage_class = STORAGE_ALIASES.get(storage_key, params.get("storage_type", "Build_StorageContainerMk1_C"))
+    storage_query = STORAGE_ALIASES.get(storage_key, params.get("storage_type", "Storage Container"))
     machine_raw = str(params.get("machine", "smelter"))
-    machine_class, default_spacing = MACHINE_ALIASES.get(machine_raw.lower(), (machine_raw, 10.0))
+    machine_query, default_spacing = MACHINE_ALIASES.get(machine_raw.lower(), (machine_raw, 10.0))
     blueprint = str(params.get("blueprint", "")).strip()
     count = max(1, min(8, int(params.get("count", 1))))
     spacing = float(params.get("spacing_m", default_spacing))
     recipe = str(params.get("recipe", "")).strip()
-    belt_mk = max(1, min(6, int(params.get("belt_mk", 3))))
-    belt_class = f"Build_ConveyorBeltMk{belt_mk}_C"
+    belt_mk = max(1, min(6, int(params.get("belt_mk", 2))))
+    belt_query = f"Conveyor Belt Mk.{belt_mk}"
     place_foundations = bool(params.get("place_foundations", True))
     wire_power = bool(params.get("wire_power", True))
     dry_run = bool(params.get("dry_run", False))
@@ -310,13 +335,13 @@ def wf_mine_to_factory(call_fn: Callable, params: dict, mcp_fn: Callable | None 
 
     steps = []
 
-    # --- STEP 1: Install Miner ---
+    # --- STEP 1: Install Miner via AIConsole /build_extractor ---
     if dry_run:
         mx, my, mz = x, y, z
-        steps.append({"step": "1_install_miner", "dryRun": True, "type": miner_type, "x": mx, "y": my, "z": mz, "yaw": yaw})
+        steps.append({"step": "1_install_miner", "dryRun": True, "type": miner_type, "x": mx, "y": my, "z": mz, "yaw": flow_yaw})
     else:
         miner_res = _safe_json(call_fn("/build_extractor", "POST", {
-            "type": miner_type, "x": x, "y": y, "z": z, "yaw": yaw,
+            "type": miner_type, "x": x, "y": y, "z": z, "yaw": flow_yaw,
             "search_radius_m": float(params.get("search_radius_m", 30.0)),
         }))
         mx = float(miner_res.get("x", x))
@@ -325,17 +350,19 @@ def wf_mine_to_factory(call_fn: Callable, params: dict, mcp_fn: Callable | None 
         steps.append({"step": "1_install_miner", "ok": bool(miner_res.get("ok")), "actor": miner_res.get("actor"), "x": mx, "y": my, "z": mz, "error": miner_res.get("error")})
 
     # Compute aligned coordinates relative to the snapped miner position
-    pad_z = mz
-    in_x, in_y, in_z = pt(16.0, 0.0, 0.0, mx, my, pad_z)
-    fac_fwd = 32.0
-    out_x, out_y, out_z = pt(50.0, 0.0, 0.0, mx, my, pad_z)
-    pole_x, pole_y, pole_z = pt(24.0, -8.0, 0.0, mx, my, pad_z)
+    pad_z = float(params.get("flat_z", round(mz + 2.0, 1)))
+    deck_z = round(pad_z + 0.5, 2)
+    port_z = round(deck_z + 1.0, 2)
+    in_x, in_y, in_z = pt(16.0, 0.0, 0.0, mx, my, deck_z)
+    fac_fwd = 34.0
+    out_x, out_y, out_z = pt(52.0, 0.0, 0.0, mx, my, deck_z)
+    pole_x, pole_y, pole_z = pt(24.0, -8.0, 0.0, mx, my, deck_z)
 
     machine_coords = []
     half = (count - 1) / 2.0
     for i in range(count):
         lat = (i - half) * spacing
-        machine_coords.append(pt(fac_fwd, lat, 0.0, mx, my, pad_z))
+        machine_coords.append(pt(fac_fwd, lat, 0.0, mx, my, deck_z))
 
     if dry_run:
         return {
@@ -343,63 +370,64 @@ def wf_mine_to_factory(call_fn: Callable, params: dict, mcp_fn: Callable | None 
             "workflow": "mine_to_factory",
             "dryRun": True,
             "layout": {
-                "miner": {"type": miner_type, "x": mx, "y": my, "z": mz, "yaw": yaw},
-                "inputStorage": {"class": storage_class, "x": in_x, "y": in_y, "z": in_z, "yaw": yaw},
+                "miner": {"type": miner_type, "x": mx, "y": my, "z": mz, "yaw": flow_yaw},
+                "flatZ": pad_z,
+                "inputStorage": {"query": storage_query, "x": in_x, "y": in_y, "z": in_z},
                 "factory": (
-                    {"blueprint": blueprint, "x": machine_coords[0][0], "y": machine_coords[0][1], "z": machine_coords[0][2], "yaw": yaw}
+                    {"blueprint": blueprint, "x": machine_coords[0][0], "y": machine_coords[0][1], "z": machine_coords[0][2]}
                     if blueprint else
-                    {"class": machine_class, "count": count, "recipe": recipe, "positions": [{"x": p[0], "y": p[1], "z": p[2]} for p in machine_coords]}
+                    {"query": machine_query, "count": count, "recipe": recipe, "positions": [{"x": p[0], "y": p[1], "z": p[2]} for p in machine_coords]}
                 ),
-                "outputStorage": {"class": storage_class, "x": out_x, "y": out_y, "z": out_z, "yaw": yaw},
+                "outputStorage": {"query": storage_query, "x": out_x, "y": out_y, "z": out_z},
                 "powerPole": {"x": pole_x, "y": pole_y, "z": pole_z} if wire_power else None,
-                "beltClass": belt_class,
+                "beltQuery": belt_query,
             },
         }
 
-    # Optional foundation pad under input storage, factory, and output storage
+    # --- STEP 2: Flat Foundation pad FIRST (prevents terrain-sink & uneven-floor errors) ---
     if place_foundations:
         f_items = []
-        width_tiles = max(3, int(math.ceil((count * spacing + 12.0) / 8.0)))
+        width_tiles = max(3, int(math.ceil((count * spacing + 16.0) / 8.0)))
         half_w = width_tiles // 2
-        for df in (16.0, 24.0, 32.0, 40.0, 48.0):
+        for df in (12.0, 20.0, 28.0, 36.0, 44.0, 52.0, 60.0):
             for dw in range(-half_w, half_w + 1):
-                fx, fy, fz = pt(df, dw * 8.0, -1.0, mx, my, pad_z)
-                f_items.append({"buildable": "Build_Foundation_8x1_01_C", "x": fx, "y": fy, "z": fz, "yaw": yaw})
+                fx, fy, _ = pt(df, dw * 8.0, 0.0, mx, my, pad_z)
+                f_items.append({"query": "Foundation", "x": fx, "y": fy, "z": pad_z, "yaw": 0, "grid": 8, "flat_z": pad_z})
         f_res = mcp("build_many", {"items": f_items})
-        steps.append({"step": "1b_foundations", "ok": bool(f_res.get("ok")), "tiles": len(f_items)})
+        steps.append({"step": "2_foundations", "ok": int(f_res.get("built", 0)) > 0, "built": f_res.get("built", 0), "tiles": len(f_items)})
 
-    # --- STEP 2: Setup Input Storage & connect Miner -> Input Storage ---
-    in_res = mcp("build", {"buildable": storage_class, "x": in_x, "y": in_y, "z": in_z, "yaw": yaw})
+    # --- STEP 3: Setup Input Storage & connect Miner -> Input Storage ---
+    in_res = mcp("build", {"query": storage_query, "x": in_x, "y": in_y, "z": in_z, "yaw": 0, "flat_z": pad_z})
     belt_in_res = mcp("build_belt", {
-        "belt_class": belt_class,
-        "from_x": mx, "from_y": my, "from_z": mz,
-        "to_x": in_x, "to_y": in_y, "to_z": in_z,
+        "query": belt_query, "mode": "curve", "radius_m": 6,
+        "from_x": mx, "from_y": my, "from_z": round(mz + 1.0, 2),
+        "to_x": in_x, "to_y": in_y, "to_z": port_z,
     })
     steps.append({
-        "step": "2_input_storage",
+        "step": "3_input_storage",
         "ok": bool(in_res.get("ok")),
         "storage": {"x": in_x, "y": in_y, "z": in_z},
         "beltOk": bool(belt_in_res.get("ok")),
     })
 
-    # --- STEP 3: Deploy Factory (Blueprint OR Machine Array) + Recipe/Overclock + Power ---
+    # --- STEP 4: Deploy Factory (Blueprint OR Machine Array) + Belt ---
     if blueprint:
-        bx, by, bz = pt(fac_fwd, 0.0, 0.0, mx, my, pad_z)
-        bp_res = _safe_json(call_fn("/blueprint/place", "POST", {"name": blueprint, "x": bx, "y": by, "z": bz, "yaw": yaw}))
-        steps.append({"step": "3_deploy_factory_blueprint", "ok": bool(bp_res.get("ok")), "blueprint": blueprint, "x": bx, "y": by, "z": bz, "result": bp_res})
+        bx, by, bz = pt(fac_fwd, 0.0, 0.0, mx, my, deck_z)
+        bp_res = _safe_json(call_fn("/blueprint/place", "POST", {"name": blueprint, "x": bx, "y": by, "z": bz, "yaw": 0}))
+        steps.append({"step": "4_deploy_factory_blueprint", "ok": bool(bp_res.get("ok")), "blueprint": blueprint, "x": bx, "y": by, "z": bz, "result": bp_res})
     else:
         built_machines = 0
         for (fx, fy, fz) in machine_coords:
-            m_res = mcp("build", {"buildable": machine_class, "x": fx, "y": fy, "z": fz, "yaw": yaw})
+            m_res = mcp("build", {"query": machine_query, "x": fx, "y": fy, "z": fz, "yaw": 0, "flat_z": pad_z})
             if m_res.get("ok"):
                 built_machines += 1
-        # Connect Input Storage -> primary machine (or center manifold)
         mid_x, mid_y, mid_z = machine_coords[len(machine_coords) // 2]
         belt_fac_res = mcp("build_belt", {
-            "belt_class": belt_class,
-            "from_x": in_x, "from_y": in_y, "from_z": in_z,
-            "to_x": mid_x, "to_y": mid_y, "to_z": mid_z,
+            "query": belt_query, "mode": "curve", "radius_m": 6,
+            "from_x": in_x, "from_y": in_y, "from_z": port_z,
+            "to_x": mid_x, "to_y": mid_y, "to_z": port_z,
         })
+        # --- STEP 5: Set Recipe & Overclock via AIConsole (crash-safe) ---
         rec_res = None
         if recipe:
             rec_res = _safe_json(call_fn("/set_recipe", "POST", {
@@ -415,9 +443,9 @@ def wf_mine_to_factory(call_fn: Callable, params: dict, mcp_fn: Callable | None 
                 "add_shards": bool(params.get("add_shards", False)),
             }))
         steps.append({
-            "step": "3_deploy_factory",
+            "step": "4_5_deploy_and_configure_factory",
             "ok": built_machines > 0,
-            "machineClass": machine_class,
+            "machine": machine_query,
             "builtCount": built_machines,
             "requestedCount": count,
             "beltFromInputOk": bool(belt_fac_res.get("ok")),
@@ -425,26 +453,27 @@ def wf_mine_to_factory(call_fn: Callable, params: dict, mcp_fn: Callable | None 
             "overclockResult": oc_res,
         })
 
+    # --- STEP 6: Wire Power sequentially ---
     if wire_power:
-        pole_res = mcp("build", {"buildable": "Build_PowerPoleMk2_C", "x": pole_x, "y": pole_y, "z": pole_z, "yaw": yaw})
+        pole_res = mcp("build", {"query": "Power Pole Mk.2", "x": pole_x, "y": pole_y, "z": pole_z, "yaw": 0, "flat_z": pad_z})
         wired = 0
         if mcp("wire", {"x1": pole_x, "y1": pole_y, "z1": pole_z, "x2": mx, "y2": my, "z2": mz}).get("ok"):
             wired += 1
         for (fx, fy, fz) in machine_coords:
             if mcp("wire", {"x1": pole_x, "y1": pole_y, "z1": pole_z, "x2": fx, "y2": fy, "z2": fz}).get("ok"):
                 wired += 1
-        steps.append({"step": "3b_power_pole", "ok": bool(pole_res.get("ok")), "x": pole_x, "y": pole_y, "z": pole_z, "wiresConnected": wired})
+        steps.append({"step": "6_power_pole", "ok": bool(pole_res.get("ok")), "x": pole_x, "y": pole_y, "z": pole_z, "wiresConnected": wired})
 
-    # --- STEP 4: Setup Output Storage & connect Factory -> Output Storage ---
-    out_res = mcp("build", {"buildable": storage_class, "x": out_x, "y": out_y, "z": out_z, "yaw": yaw})
+    # --- STEP 7: Output Storage & Belt ---
+    out_res = mcp("build", {"query": storage_query, "x": out_x, "y": out_y, "z": out_z, "yaw": 0, "flat_z": pad_z})
     mid_x, mid_y, mid_z = machine_coords[len(machine_coords) // 2]
     belt_out_res = mcp("build_belt", {
-        "belt_class": belt_class,
-        "from_x": mid_x, "from_y": mid_y, "from_z": mid_z,
-        "to_x": out_x, "to_y": out_y, "to_z": out_z,
+        "query": belt_query, "mode": "curve", "radius_m": 6,
+        "from_x": mid_x, "from_y": mid_y, "from_z": port_z,
+        "to_x": out_x, "to_y": out_y, "to_z": port_z,
     })
     steps.append({
-        "step": "4_output_storage",
+        "step": "7_output_storage",
         "ok": bool(out_res.get("ok")),
         "storage": {"x": out_x, "y": out_y, "z": out_z},
         "beltOk": bool(belt_out_res.get("ok")),
@@ -457,7 +486,7 @@ def wf_mine_to_factory(call_fn: Callable, params: dict, mcp_fn: Callable | None 
     return {
         "ok": all_ok,
         "workflow": "mine_to_factory",
-        "summary": f"{miner_type} -> {storage_class} -> {blueprint or f'{count}x {machine_class}'} -> {storage_class}",
+        "summary": f"{miner_type} -> {storage_query} -> {blueprint or f'{count}x {machine_query}'} -> {storage_query}",
         "steps": steps,
     }
 

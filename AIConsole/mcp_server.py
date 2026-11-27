@@ -12,10 +12,13 @@ import difflib
 import json
 import os
 import sys
+import threading
 import urllib.error
 import urllib.request
 
 from workflows import WORKFLOWS, run_workflow
+
+_HTTP_LOCK = threading.Lock()
 
 BASE_URL = os.environ.get("AI_CONSOLE_URL", "http://127.0.0.1:8897").rstrip("/")
 MAX_RESPONSE_CHARS = int(os.environ.get("AI_CONSOLE_MAX_CHARS", "16000"))
@@ -401,21 +404,22 @@ def raw_http_call(path: str, method: str = "GET", body: dict | None = None) -> s
         if method == "GET":
             method = "POST"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            text = resp.read().decode("utf-8", errors="replace")
-            if len(text) > MAX_RESPONSE_CHARS:
-                text = text[:MAX_RESPONSE_CHARS] + f'\n... [truncated {len(text) - MAX_RESPONSE_CHARS} chars; pass a smaller limit or radius_m]'
-            return text
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="replace")
-        return json.dumps({"ok": False, "status": e.code, "error": err_body or str(e)})
-    except Exception as e:
-        return json.dumps({
-            "ok": False,
-            "error": f"Failed to reach {url}: {e}",
-            "hint": "Ensure Satisfactory is running with the AIConsole mod loaded.",
-        })
+    with _HTTP_LOCK:
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                text = resp.read().decode("utf-8", errors="replace")
+                if len(text) > MAX_RESPONSE_CHARS:
+                    text = text[:MAX_RESPONSE_CHARS] + f'\n... [truncated {len(text) - MAX_RESPONSE_CHARS} chars; pass a smaller limit or radius_m]'
+                return text
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace")
+            return json.dumps({"ok": False, "status": e.code, "error": err_body or str(e)})
+        except Exception as e:
+            return json.dumps({
+                "ok": False,
+                "error": f"Failed to reach {url}: {e}",
+                "hint": "Ensure Satisfactory is running with the AIConsole mod loaded.",
+            })
 
 
 def _merge_spatial(args: dict) -> dict:

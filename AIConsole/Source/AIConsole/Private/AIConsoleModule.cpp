@@ -2374,16 +2374,17 @@ static TSharedPtr<FJsonObject> BuildResourceExtractorAt(
 	APlayerController* PC = World->GetFirstPlayerController();
 	APawn* InstigatorPawn = PC ? PC->GetPawn() : nullptr;
 
-	// Find nearest resource node unless water extractor
-	AFGResourceNodeBase* BestNode = nullptr;
+	// Find nearest true resource node (skip hand-mineable AFGResourceDeposit boulders!) unless water extractor
+	AFGResourceNode* BestNode = nullptr;
 	const bool bIsWater = RecipeName.Contains(TEXT("WaterPump"), ESearchCase::IgnoreCase);
 	if (!bIsWater)
 	{
 		float BestDistSq = SearchRadiusCm * SearchRadiusCm;
-		for (TActorIterator<AFGResourceNodeBase> It(World); It; ++It)
+		for (TActorIterator<AFGResourceNode> It(World); It; ++It)
 		{
-			AFGResourceNodeBase* Node = *It;
+			AFGResourceNode* Node = *It;
 			if (!IsValid(Node)) continue;
+			if (Node->GetClass()->GetName().Contains(TEXT("Deposit"), ESearchCase::IgnoreCase)) continue;
 			const float D2 = FVector::DistSquared(Node->GetActorLocation(), TargetCm);
 			if (D2 < BestDistSq)
 			{
@@ -2394,7 +2395,13 @@ static TSharedPtr<FJsonObject> BuildResourceExtractorAt(
 	}
 
 	const FVector PlaceLoc = BestNode ? BestNode->GetActorLocation() : TargetCm;
-	AFGHologram* Holo = AFGHologram::SpawnHologramFromRecipe(RecipeClass, nullptr, PlaceLoc, InstigatorPawn);
+	if (!PC || !InstigatorPawn)
+	{
+		Resp->SetBoolField(TEXT("ok"), false);
+		Resp->SetStringField(TEXT("error"), TEXT("No active PlayerController/Pawn for hologram owner"));
+		return Resp;
+	}
+	AFGHologram* Holo = AFGHologram::SpawnHologramFromRecipe(RecipeClass, PC, PlaceLoc, InstigatorPawn);
 	if (!Holo)
 	{
 		Resp->SetBoolField(TEXT("ok"), false);
@@ -2414,13 +2421,19 @@ static TSharedPtr<FJsonObject> BuildResourceExtractorAt(
 		Hit.Component = BestNode->GetRootComponent() ? Cast<UPrimitiveComponent>(BestNode->GetRootComponent()) : nullptr;
 	}
 
-	Holo->SetHologramLocationAndRotation(Hit);
-	// Scroll rotation to desired yaw (each scroll step is typically 15 or 45 deg; also set actor yaw)
+	const bool bSnapped = Holo->TrySnapToActor(Hit);
+	if (!bSnapped)
+	{
+		Holo->SetHologramLocationAndRotation(Hit);
+	}
 	const int32 ScrollSteps = FMath::RoundToInt(FMath::UnwindDegrees(YawDeg) / 15.0f);
 	if (ScrollSteps != 0)
 	{
 		Holo->ScrollRotate(ScrollSteps, 15);
-		Holo->SetHologramLocationAndRotation(Hit);
+		if (!Holo->TrySnapToActor(Hit))
+		{
+			Holo->SetHologramLocationAndRotation(Hit);
+		}
 	}
 
 	TArray<TSubclassOf<UFGConstructDisqualifier>> Disqs;
@@ -2429,6 +2442,16 @@ static TSharedPtr<FJsonObject> BuildResourceExtractorAt(
 	for (auto& D : Disqs)
 	{
 		if (D) DisqArr.Add(MakeShareable(new FJsonValueString(D->GetName())));
+	}
+
+	if (!bIsWater && !bSnapped)
+	{
+		Holo->Destroy();
+		Resp->SetBoolField(TEXT("ok"), false);
+		Resp->SetStringField(TEXT("error"), TEXT("Extractor hologram failed to snap to a valid resource node (clear any deposit boulder on top first or check coordinates)"));
+		if (BestNode) Resp->SetStringField(TEXT("node"), BestNode->GetName());
+		Resp->SetArrayField(TEXT("disqualifiers"), DisqArr);
+		return Resp;
 	}
 
 	TArray<AActor*> Children;
@@ -2887,8 +2910,8 @@ static TSharedPtr<FJsonObject> SetProductionBoostInRegion(
 	TSharedPtr<FJsonObject> Resp = MakeShareable(new FJsonObject());
 	if (!World) { Resp->SetBoolField(TEXT("ok"), false); Resp->SetStringField(TEXT("error"), TEXT("No active world")); return Resp; }
 
-	TSubclassOf<UFGItemDescriptor> SloopDesc = bAddSomersloops ? FindItemDescriptorByName(TEXT("Desc_WAT1_C")) : nullptr;
 	const float R2 = RadiusCm * RadiusCm;
+	const float ClampedBoost = FMath::Clamp(BoostValue, 1.0f, 2.0f);
 	int32 Updated = 0;
 
 	for (TActorIterator<AFGBuildableFactory> It(World); It; ++It)
@@ -2900,21 +2923,14 @@ static TSharedPtr<FJsonObject> SetProductionBoostInRegion(
 		if (bUseZ && (Loc.Z < ZMinCm || Loc.Z > ZMaxCm)) continue;
 		if (FVector::DistSquared(Loc, CenterCm) > R2) continue;
 
-		if (bAddSomersloops && SloopDesc)
-		{
-			if (UFGInventoryComponent* PotInv = F->GetPotentialInventory())
-			{
-				const int32 NeedSloops = FMath::Clamp(FMath::CeilToInt((BoostValue - 1.0f) * 4.0f), 1, 4);
-				PotInv->AddStack(FInventoryStack(NeedSloops, SloopDesc), true);
-			}
-		}
-		F->SetPendingProductionBoost(BoostValue);
+		(void)bAddSomersloops;
+		F->SetPendingProductionBoost(ClampedBoost);
 		Updated++;
 	}
 
 	Resp->SetBoolField(TEXT("ok"), Updated > 0);
 	Resp->SetNumberField(TEXT("updated"), Updated);
-	Resp->SetNumberField(TEXT("productionBoost"), BoostValue);
+	Resp->SetNumberField(TEXT("productionBoost"), ClampedBoost);
 	return Resp;
 }
 
