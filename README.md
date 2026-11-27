@@ -67,4 +67,8 @@ Source/SatisfactoryMCP/
 
 ## License
 
+## AI Console Companion Mod (`AIConsole/`)
+
+This fork also includes the [`AIConsole`](AIConsole/README.md) companion SML mod (`http://127.0.0.1:8897`, **69 HTTP/JSON routes**) and a zero-dependency Python 3 MCP stdio wrapper (`AIConsole/mcp_server.py`) adding full rail/train networks, pipes/valves/fluid buffers, hypertubes, lifts, smart splitters, extractors, blueprints, overclocking/Somersloops, drones, trucks, 1.0 portals, lights, progression/MAM/Hard Drives/AWESOME Sink, Dimensional Depot, collectibles, foliage clearing, map markers, screenshots, smooth player movement, and a transient **AI Pioneer** companion avatar.
+
 MIT — see [LICENSE](LICENSE).
