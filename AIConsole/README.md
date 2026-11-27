@@ -1,21 +1,15 @@
 # AI Console (`AIConsole`)
 
-Companion SML C++ mod for Satisfactory 1.0/1.1 exposing **69 local HTTP/JSON routes** on `http://127.0.0.1:8897` plus a zero-dependency Python 3 MCP stdio server (`mcp_server.py`) so any LLM client can discover and control every system in the game.
+Companion SML C++ mod for Satisfactory 1.0/1.1 exposing **69 local HTTP/JSON routes** on `http://127.0.0.1:8897`, plus a **universal, zero-dependency LLM layer** (`mcp_server.py`, `llm_agent.py`, `SYSTEM_PROMPT.md`) designed to work reliably with **any** LLM — from frontier models (Claude, Gemini, GPT) to smaller local models (Ollama, LM Studio, vLLM, OpenRouter).
 
-## Features (69 Routes)
+## Why It Works Well With Any LLM
 
-Query `GET http://127.0.0.1:8897/help` while Satisfactory is running for the live self-documenting endpoint catalog and parameter schemas.
+- **14 clean, typed domain tools** instead of dumping 69 raw tools or forcing freeform JSON (`rail_network`, `factory_control`, `build_logistics`, `power_and_fluids`, `transport_and_portals`, `inventory_and_depot`, `progression_and_research`, `world_and_environment`, `customize_and_signs`, `ai_pioneer`, `player_and_camera`, `console_command`, `console_help`, `console_call`).
+- **Automatic input repair:** parses stringified JSON params, normalizes common alias typos (`radius` → `radius_m`, `pos` → `x,y,z`, `clock` → `clock_pct`), auto-fills missing `(x, y, z)` from the player's current position, truncates oversized responses safely, and returns fuzzy `"didYouMean"` hints on typos.
+- **Self-documenting API:** `GET http://127.0.0.1:8897/help` returns all 69 routes directly from the running game.
+- **Universal System Prompt:** [SYSTEM_PROMPT.md](SYSTEM_PROMPT.md) packs coordinate rules, best practices, and few-shot examples in < 600 tokens.
 
-- **Rail & Trains:** stations, freight platforms (load/unload/flip), straight & curved tracks, turnarounds, block & path signals, timetables, per-stop docking rules (`FTrainDockingRuleSet`), train spawning, autopilot/docking/rerail, orphaned train cleanup, global rail graph rebuild, and full network health diagnostics (`/rail_status`).
-- **Logistics & Fluids:** Mk.1–2 pipes, hypertubes, Mk.1–6 conveyor lifts, Smart/Programmable Splitter rules, belt item & mixed-belt jam inspection, pipe network flow/headlift inspection, valve flow limits, fluid buffer inspection & network flushing.
-- **Factory & Power:** exact/alternate recipe assignment, overclocking/shards, Somersloop production boost, standby/pause toggle, productivity audits, power grid & priority power switch control, generator diagnostics (coal/fuel/nuclear waste), unpowered machine scan, and wire inspection/disconnection.
-- **Extractors, Blueprints & Customizer:** hologram-snapped miners (Mk.1–3), oil/water extractors & pressurizers, native `.sbp` blueprint list/create/place, signs, custom colors, 16 global Color Swatches, and foundation/wall Material swaps.
-- **Drones, Trucks & Portals:** Drone Port list/rename/pair, Truck Station load/unload mode, wheeled vehicle unstuck/autopilot toggle/path nodes, and 1.0 Main/Satellite Portal linking.
-- **Progression, World & Companion:** HUB/Space Elevator/MAM/Hard Drive/AWESOME Sink control, Dimensional Depot read/withdraw/upload, crash-safe inventory transfer, player inventory & equipment, world collectibles (slugs, spheres, somersloops, drop pods), foliage clearing, lights, map markers, radar towers, time-of-day, creature management, multiplayer admin, console command execution, in-game screenshots (`/capture_view`), smooth player movement (`/move_player`), and a transient **AI Pioneer** companion avatar (`/ai_pioneer`).
-
-## MCP Client Configuration
-
-`mcp_server.py` uses only the Python 3 standard library (no `pip` packages needed):
+## Option 1: MCP Client (Antigravity, Claude Desktop, Cursor, Cline, Open WebUI, etc.)
 
 ```json
 {
@@ -28,4 +22,22 @@ Query `GET http://127.0.0.1:8897/help` while Satisfactory is running for the liv
     }
   }
 }
+```
+
+## Option 2: Direct Universal LLM Runner (Ollama, LM Studio, vLLM, OpenAI, OpenRouter)
+
+`llm_agent.py` uses only the Python 3 standard library and speaks the standard OpenAI Chat Completions + Tool Calling API:
+
+```bash
+# Ollama (default: http://127.0.0.1:11434/v1)
+python3 AIConsole/llm_agent.py --model qwen2.5:14b
+
+# LM Studio
+python3 AIConsole/llm_agent.py --base-url http://127.0.0.1:1234/v1 --model local-model
+
+# OpenRouter / OpenAI
+python3 AIConsole/llm_agent.py --base-url https://openrouter.ai/api/v1 --api-key "$OPENROUTER_API_KEY" --model anthropic/claude-3.5-sonnet
+
+# One-shot command
+python3 AIConsole/llm_agent.py --model qwen2.5:14b "Check rail status and spawn the AI pioneer to follow me"
 ```
