@@ -15,6 +15,8 @@ import sys
 import urllib.error
 import urllib.request
 
+from workflows import WORKFLOWS, run_workflow
+
 BASE_URL = os.environ.get("AI_CONSOLE_URL", "http://127.0.0.1:8897").rstrip("/")
 MAX_RESPONSE_CHARS = int(os.environ.get("AI_CONSOLE_MAX_CHARS", "16000"))
 
@@ -49,8 +51,32 @@ SPATIAL_PATHS = {
     "/creatures",
 }
 
-# 14 clean, domain-grouped tools with explicit enums and forgiving params.
+# 15 clean, domain-grouped tools with explicit enums and forgiving params.
 TOOLS = [
+    {
+        "name": "smart_workflow",
+        "description": (
+            "Run a high-level one-shot workflow combining multiple AIConsole calls. "
+            "Use 'world_snapshot' first to inspect the whole save in one call, "
+            "'diagnose_area' to find all idle/unpowered machines, mixed belts, and pipe issues nearby, "
+            "'daylight_screenshot' to snap a clean daylight PNG, or 'safe_backup' to save a timestamped backup."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workflow": {
+                    "type": "string",
+                    "enum": list(WORKFLOWS.keys()),
+                },
+                "x": {"type": "number", "description": "Optional center X in meters (defaults to player X)."},
+                "y": {"type": "number", "description": "Optional center Y in meters (defaults to player Y)."},
+                "z": {"type": "number", "description": "Optional center Z in meters (defaults to player Z)."},
+                "radius_m": {"type": "number", "description": "Optional radius in meters (default 150)."},
+                "params": {"type": "object", "description": "Optional workflow-specific parameters (e.g. prefix, filename, yaw, pitch)."},
+            },
+            "required": ["workflow"],
+        },
+    },
     {
         "name": "rail_network",
         "description": (
@@ -402,6 +428,11 @@ def _merge_spatial(args: dict) -> dict:
 
 def dispatch_tool(name: str, raw_args) -> str:
     args = _coerce_dict(raw_args)
+
+    if name == "smart_workflow":
+        wf_name = str(args.get("workflow", "world_snapshot"))
+        wf_params = _merge_spatial(args)
+        return run_workflow(wf_name, raw_http_call, wf_params)
 
     if name == "console_help" or name == "satisfactory_console_help":
         return raw_http_call("/help", "GET", None)
