@@ -56,10 +56,10 @@ TOOLS = [
     {
         "name": "smart_workflow",
         "description": (
-            "Run a high-level one-shot workflow combining multiple AIConsole calls. "
-            "Use 'world_snapshot' first to inspect the whole save in one call, "
-            "'diagnose_area' to find all idle/unpowered machines, mixed belts, and pipe issues nearby, "
-            "'daylight_screenshot' to snap a clean daylight PNG, or 'safe_backup' to save a timestamped backup."
+            "Run a high-level one-shot workflow combining multiple AIConsole (+ SatisfactoryMCP) calls. "
+            "Workflows: 'world_snapshot' (full save overview), 'diagnose_area' (idle/unpowered machines, mixed belts, pipe issues), "
+            "'mine_to_factory' (1: install miner -> 2: input storage + belt -> 3: deploy factory/blueprint + recipe + power -> 4: output storage + belt), "
+            "'daylight_screenshot' (noon PNG capture), 'safe_backup' (timestamped save)."
         ),
         "inputSchema": {
             "type": "object",
@@ -68,11 +68,11 @@ TOOLS = [
                     "type": "string",
                     "enum": list(WORKFLOWS.keys()),
                 },
-                "x": {"type": "number", "description": "Optional center X in meters (defaults to player X)."},
-                "y": {"type": "number", "description": "Optional center Y in meters (defaults to player Y)."},
-                "z": {"type": "number", "description": "Optional center Z in meters (defaults to player Z)."},
+                "x": {"type": "number", "description": "Optional center/node X in meters (defaults to player X)."},
+                "y": {"type": "number", "description": "Optional center/node Y in meters (defaults to player Y)."},
+                "z": {"type": "number", "description": "Optional center/node Z in meters (defaults to player Z)."},
                 "radius_m": {"type": "number", "description": "Optional radius in meters (default 150)."},
-                "params": {"type": "object", "description": "Optional workflow-specific parameters (e.g. prefix, filename, yaw, pitch)."},
+                "params": {"type": "object", "description": "Workflow parameters (e.g. for mine_to_factory: yaw, miner_type, storage_type, machine, count, recipe, blueprint, belt_mk, clock_pct, add_shards, place_foundations, wire_power, label, dry_run)."},
             },
             "required": ["workflow"],
         },

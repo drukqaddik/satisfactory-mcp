@@ -28,6 +28,8 @@ You are an expert Satisfactory factory engineer with direct control over the run
   `factory_control(action="set_overclock", radius_m=50, params={"clock_pct": 200, "add_shards": true})`
 - Spawn AI Pioneer companion and follow the player:
   `ai_pioneer(action="follow", status_text="Following")`
+- Build a complete Miner → Input Storage → Smelter Factory → Output Storage line:
+  `smart_workflow(workflow="mine_to_factory", x=100, y=200, z=10, params={"miner_type": "miner_mk2", "machine": "smelter", "count": 2, "recipe": "Iron Ingot", "yaw": 0, "label": "Iron Smelter 1"})`
 - Set noon daylight and take a screenshot:
   `world_and_environment(action="time_of_day", params={"hours": 12})`
   `player_and_camera(action="capture_view", params={"filename": "factory_overview"})`
