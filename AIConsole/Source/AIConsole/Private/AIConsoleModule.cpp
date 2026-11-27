@@ -1843,9 +1843,8 @@ static int32 SetOverclockInRegion(
 	bool bSetBoost, float Boost, bool bInsertShards)
 {
 	if (!World) return 0;
+	(void)bInsertShards; // Never mutate mInventoryPotential directly (GetNumItems/AddStack can AV on Shipping builds)
 	const float R2 = RadiusCm * RadiusCm;
-	TSubclassOf<UFGItemDescriptor> ShardDesc = bInsertShards ? FindItemDescriptorByName(TEXT("Desc_CrystalShard_C")) : nullptr;
-	TSubclassOf<UFGItemDescriptor> SloopDesc = bInsertShards ? FindItemDescriptorByName(TEXT("Desc_WAT1_C")) : nullptr;
 
 	int32 Updated = 0;
 	for (TActorIterator<AFGBuildableFactory> It(World); It; ++It)
@@ -1859,32 +1858,12 @@ static int32 SetOverclockInRegion(
 		if (bSetPercent && Fac->GetCanChangePotential())
 		{
 			const float TargetPot = FMath::Clamp(Percent / 100.0f, 0.01f, 2.5f);
-			if (bInsertShards && ShardDesc && TargetPot > 1.0f)
-			{
-				if (UFGInventoryComponent* PotInv = Fac->GetPotentialInventory())
-				{
-					const int32 NeedShards = FMath::Clamp(FMath::CeilToInt((TargetPot - 1.0f) / 0.5f), 0, 3);
-					const int32 HaveShards = PotInv->GetNumItems(ShardDesc);
-					if (NeedShards > HaveShards)
-						PotInv->AddStack(FInventoryStack(NeedShards - HaveShards, ShardDesc), true);
-				}
-			}
 			Fac->SetPendingPotential(TargetPot);
 			bDid = true;
 		}
 		if (bSetBoost && Fac->CanChangeProductionBoost())
 		{
 			const float TargetBoost = FMath::Clamp(Boost, 1.0f, 2.0f);
-			if (bInsertShards && SloopDesc && TargetBoost > 1.0f)
-			{
-				if (UFGInventoryComponent* PotInv = Fac->GetPotentialInventory())
-				{
-					const int32 NeedSloops = FMath::Clamp(FMath::CeilToInt((TargetBoost - 1.0f) * 4.0f), 1, 4);
-					const int32 HaveSloops = PotInv->GetNumItems(SloopDesc);
-					if (NeedSloops > HaveSloops)
-						PotInv->AddStack(FInventoryStack(NeedSloops - HaveSloops, SloopDesc), true);
-				}
-			}
 			Fac->SetPendingProductionBoost(TargetBoost);
 			bDid = true;
 		}
