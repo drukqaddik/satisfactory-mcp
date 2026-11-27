@@ -16,7 +16,7 @@ import threading
 import urllib.error
 import urllib.request
 
-from workflows import WORKFLOWS, run_workflow
+from workflows import WORKFLOWS, default_mcp_call, run_workflow
 
 _HTTP_LOCK = threading.Lock()
 
@@ -60,8 +60,10 @@ TOOLS = [
         "name": "smart_workflow",
         "description": (
             "Run a high-level one-shot workflow combining multiple AIConsole (+ SatisfactoryMCP) calls. "
-            "Workflows: 'world_snapshot' (full save overview), 'diagnose_area' (idle/unpowered machines, mixed belts, pipe issues), "
-            "'mine_to_factory' (1: install miner -> 2: input storage + belt -> 3: deploy factory/blueprint + recipe + power -> 4: output storage + belt), "
+            "Workflows: 'world_snapshot' (full save overview), 'survey_resources' (find nearest Iron/Copper/Coal nodes + recommended flat_z), "
+            "'build_power_plant' (lay flat pad + build & fuel Biomass Burners + wire Power Poles), "
+            "'diagnose_area' (idle/unpowered machines, mixed belts, pipe issues), "
+            "'mine_to_factory' (1: install miner -> 2: flat pad + input storage -> 3: deploy factory + recipe + power -> 4: output storage), "
             "'daylight_screenshot' (noon PNG capture), 'safe_backup' (timestamped save)."
         ),
         "inputSchema": {
@@ -309,6 +311,31 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
+        "name": "safe_build",
+        "description": (
+            "Crash-safe, serialized builder for foundations, machines, storages, belts, wires, dismantles, and machine status. "
+            "Automatically blocks crash-prone routes (use factory_control for set_recipe). "
+            "Actions: build, build_many, build_belt, wire, dismantle, get_machine_status, get_ground_z, get_resource_nodes, set_phase."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "build", "build_many", "build_belt", "wire", "dismantle",
+                        "get_machine_status", "get_ground_z", "get_resource_nodes", "set_phase",
+                    ],
+                },
+                "params": {
+                    "type": "object",
+                    "description": "Action parameters in meters (e.g. build:{query,x,y,z,yaw,flat_z,grid}, build_belt:{query,from_x..z,to_x..z,mode,radius_m}, wire:{x1..z1,x2..z2}, set_phase:{index}).",
+                },
+            },
+            "required": ["action"],
+        },
+    },
+    {
         "name": "console_call",
         "description": "Direct fallback to call any of the 69 AIConsole endpoints by path (e.g. '/rail_status').",
         "inputSchema": {
@@ -436,7 +463,41 @@ def dispatch_tool(name: str, raw_args) -> str:
     if name == "smart_workflow":
         wf_name = str(args.get("workflow", "world_snapshot"))
         wf_params = _merge_spatial(args)
+        if wf_name in ("survey_resources", "build_power_plant", "diagnose_area") and not ("x" in wf_params and "y" in wf_params):
+            pos = _get_player_pos()
+            if pos is not None:
+                wf_params.setdefault("x", round(pos[0], 2))
+                wf_params.setdefault("y", round(pos[1], 2))
+                wf_params.setdefault("z", round(pos[2], 2))
         return run_workflow(wf_name, raw_http_call, wf_params)
+
+    if name == "safe_build":
+        act = str(args.get("action", "get_machine_status"))
+        p = _coerce_dict(args.get("params"))
+        # Normalize common LLM argument aliases so smaller models succeed on try 1
+        if act in ("build", "build_belt") and "query" not in p:
+            for alias in ("buildable", "belt_class", "name", "type"):
+                if alias in p:
+                    p["query"] = p.pop(alias)
+                    break
+        if act == "dismantle" and "radius_m" in p and "radius" not in p:
+            p["radius"] = p.pop("radius_m")
+        if act == "set_phase" and "phase" in p and "index" not in p:
+            p["index"] = p.pop("phase")
+        if act in ("get_machine_status", "get_resource_nodes"):
+            if "x" in p and "near_x" not in p:
+                p["near_x"] = p.pop("x")
+            if "y" in p and "near_y" not in p:
+                p["near_y"] = p.pop("y")
+            if "z" in p and "near_z" not in p:
+                p["near_z"] = p.pop("z")
+            if "radius" in p and "radius_m" not in p:
+                p["radius_m"] = p.pop("radius")
+            if "near_x" not in p:
+                pos = _get_player_pos()
+                if pos is not None:
+                    p["near_x"], p["near_y"], p["near_z"] = round(pos[0], 2), round(pos[1], 2), round(pos[2], 2)
+        return json.dumps(default_mcp_call(act, p))
 
     if name == "console_help" or name == "satisfactory_console_help":
         return raw_http_call("/help", "GET", None)

@@ -491,9 +491,145 @@ def wf_mine_to_factory(call_fn: Callable, params: dict, mcp_fn: Callable | None 
     }
 
 
+def wf_survey_resources(call_fn: Callable, params: dict, mcp_fn: Callable | None = None) -> dict:
+    """Find nearest resource nodes and recommend a flat_z elevation for a South-flowing factory deck."""
+    mcp = mcp_fn or default_mcp_call
+    x = float(params.get("x", 0.0))
+    y = float(params.get("y", 0.0))
+    z = float(params.get("z", 0.0))
+    radius_m = float(params.get("radius_m", 500.0))
+    resource = str(params.get("resource", "Iron")).strip() or "Iron"
+    limit = max(1, min(15, int(params.get("limit", 6))))
+
+    res = mcp("get_resource_nodes", {
+        "near_x": x, "near_y": y, "near_z": z,
+        "radius_m": radius_m, "resource": resource,
+    })
+    nodes = res.get("nodes") or []
+    ranked = []
+    for n in nodes:
+        nx, ny, nz = float(n.get("x", 0)), float(n.get("y", 0)), float(n.get("z", 0))
+        dist = round(math.hypot(nx - x, ny - y), 1)
+        ranked.append({
+            "resource": n.get("resource", resource),
+            "purity": n.get("purity"),
+            "distance_m": dist,
+            "x": round(nx, 1), "y": round(ny, 1), "z": round(nz, 1),
+        })
+    ranked.sort(key=lambda d: d["distance_m"])
+    top = ranked[:limit]
+
+    rec_flat_z = None
+    if top:
+        nx, ny, nz = top[0]["x"], top[0]["y"], top[0]["z"]
+        sample_zs = [nz]
+        for dy in (20.0, 50.0, 80.0):
+            g = mcp("get_ground_z", {"x": nx, "y": ny + dy})
+            if "groundZ_m" in g:
+                sample_zs.append(float(g["groundZ_m"]))
+        rec_flat_z = float(math.ceil(max(sample_zs)) + 2)
+
+    return {
+        "ok": True,
+        "workflow": "survey_resources",
+        "resource": resource,
+        "totalFound": len(ranked),
+        "nearest": top,
+        "recommendedFlatZ": rec_flat_z,
+        "hint": "Use build_logistics(action='build_extractor') on a node, and lay Foundations at recommendedFlatZ South (+Y) of it.",
+    }
+
+
+def wf_build_power_plant(call_fn: Callable, params: dict, mcp_fn: Callable | None = None) -> dict:
+    """
+    Crash-safe Biomass Power Plant builder:
+      1) Lay flat 1m Foundations first
+      2) Build `count` Biomass Burners along +Y (10m spacing) & fuel each with Solid Biofuel (inventory_index=1)
+      3) Place Power Poles Mk.1 (1 per 2 burners) & wire all burners + chain poles into one grid
+    """
+    mcp = mcp_fn or default_mcp_call
+    x = float(params.get("x", 0.0))
+    y = float(params.get("y", 0.0))
+    z = float(params.get("z", 0.0))
+    count = max(1, min(12, int(params.get("count", 6))))
+    fuel_count = max(0, min(200, int(params.get("fuel_count", 200))))
+
+    if "flat_z" in params and params["flat_z"] is not None:
+        flat_z = float(params["flat_z"])
+    else:
+        g = mcp("get_ground_z", {"x": x, "y": y})
+        flat_z = float(math.ceil(float(g.get("groundZ_m", z))) + 2)
+    deck_z = round(flat_z + 0.5, 2)
+
+    # 1. Lay flat 1m foundations under burners (x) and power poles (x + 8)
+    tiles = []
+    span_y = count * 10 + 12
+    for dy in range(-4, span_y, 8):
+        for dx in (-8, 0, 8, 16):
+            tiles.append({"query": "Foundation", "x": round(x + dx, 1), "y": round(y + dy, 1), "z": flat_z, "yaw": 0, "grid": 8, "flat_z": flat_z})
+    built_f = 0
+    for i in range(0, len(tiles), 40):
+        r = mcp("build_many", {"items": tiles[i:i+40]})
+        built_f += int(r.get("built", 0))
+
+    # 2. Place & fuel Biomass Burners
+    gens = []
+    for i in range(count):
+        gy = round(y + i * 10.0, 1)
+        r = mcp("build", {"query": "Biomass Burner", "x": x, "y": gy, "z": deck_z, "yaw": 0})
+        if r.get("ok"):
+            az = float(r["at"]["z"])
+            gens.append((x, gy, az))
+            if fuel_count > 0:
+                call_fn("/transfer_inventory", "POST", {
+                    "x": x, "y": gy, "z": az, "radius_m": 3.0,
+                    "action": "add", "item": "Desc_Biofuel_C", "count": fuel_count, "inventory_index": 1,
+                })
+
+    # 3. Place Power Poles Mk.1 (1 pole per 2 burners) & wire into a single chain
+    poles = []
+    for p_idx in range(0, len(gens), 2):
+        py = round(y + p_idx * 10.0 + 5.0, 1)
+        px = round(x + 8.0, 1)
+        r = mcp("build", {"query": "Power Pole Mk.1", "x": px, "y": py, "z": deck_z, "yaw": 0})
+        if r.get("ok"):
+            poles.append((px, py, float(r["at"]["z"])))
+
+    wires_ok = 0
+    wires_total = 0
+    for idx, pole in enumerate(poles):
+        for g_idx in (idx * 2, idx * 2 + 1):
+            if g_idx < len(gens):
+                wires_total += 1
+                g = gens[g_idx]
+                if mcp("wire", {"x1": pole[0], "y1": pole[1], "z1": pole[2], "x2": g[0], "y2": g[1], "z2": g[2]}).get("ok"):
+                    wires_ok += 1
+        if idx > 0:
+            wires_total += 1
+            prev = poles[idx - 1]
+            if mcp("wire", {"x1": prev[0], "y1": prev[1], "z1": prev[2], "x2": pole[0], "y2": pole[1], "z2": pole[2]}).get("ok"):
+                wires_ok += 1
+
+    pwr = _safe_json(call_fn("/power_switches", "GET", None))
+    return {
+        "ok": len(gens) > 0,
+        "workflow": "build_power_plant",
+        "flatZ": flat_z,
+        "deckZ": deck_z,
+        "foundationsBuilt": built_f,
+        "burnersBuilt": len(gens),
+        "polesBuilt": len(poles),
+        "wiresConnected": f"{wires_ok}/{wires_total}",
+        "tieInPole": {"x": poles[-1][0], "y": poles[-1][1], "z": poles[-1][2]} if poles else None,
+        "powerGrids": pwr.get("powerGrids") or [],
+    }
+
+
 WORKFLOWS: dict[str, Callable] = {
     "world_snapshot": wf_world_snapshot,
     "diagnose_area": wf_diagnose_area,
+    "survey_resources": wf_survey_resources,
+    "build_power_plant": wf_build_power_plant,
     "daylight_screenshot": wf_daylight_screenshot,
     "safe_backup": wf_safe_backup,
     "mine_to_factory": wf_mine_to_factory,
