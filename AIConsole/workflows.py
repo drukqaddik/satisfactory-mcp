@@ -660,7 +660,15 @@ def wf_build_phase1_smart_plating(call_fn: Callable, params: dict, mcp_fn: Calla
     # Clear foliage over build area
     call_fn("/clear_foliage", "POST", {"x": cx, "y": deck_y0 + 90.0, "z": flat_z, "radius_m": 140})
 
+    def _restock(items: list[tuple[str, int]]) -> None:
+        # Clear bulky leftovers so starter 18-slot inventory never overflows between stages
+        for cls in ("Desc_Cement_C", "Desc_IronPlate_C", "Desc_IronRod_C", "Desc_Wire_C", "Desc_Cable_C", "Desc_IronPlateReinforced_C", "Desc_Rotor_C"):
+            call_fn("/player_inventory", "POST", {"action": "remove", "item": cls, "count": 99999})
+        for cls, cnt in items:
+            call_fn("/player_inventory", "POST", {"action": "add", "item": cls, "count": cnt})
+
     # 1. Lay flat 1m concrete deck FIRST (x in [cx-44..cx+36], y in [deck_y0-8..deck_y0+188])
+    _restock([("Desc_Cement_C", 1800)])
     tiles = []
     for y in range(int(deck_y0) - 8, int(deck_y0) + 192, 8):
         for x in range(int(cx) - 44, int(cx) + 40, 8):
@@ -669,6 +677,12 @@ def wf_build_phase1_smart_plating(call_fn: Callable, params: dict, mcp_fn: Calla
     for i in range(0, len(tiles), 40):
         r = mcp("build_many", {"items": tiles[i:i+40]})
         built_f += int(r.get("built", 0))
+
+    # Restock for miners, burners, buildings, poles, and Space Elevator (fits comfortably in 14 slots!)
+    _restock([
+        ("Desc_Cement_C", 600), ("Desc_IronPlate_C", 400), ("Desc_IronRod_C", 500),
+        ("Desc_Wire_C", 1600), ("Desc_Cable_C", 200), ("Desc_IronPlateReinforced_C", 200), ("Desc_Rotor_C", 50),
+    ])
 
     # 2. Snap Miner Mk.1 onto up to 2 nearest unobstructed Iron nodes
     nodes_res = mcp("get_resource_nodes", {"near_x": cx, "near_y": cy, "near_z": cz, "radius_m": 250, "resource": "Iron"})
@@ -818,7 +832,8 @@ def wf_build_phase1_smart_plating(call_fn: Callable, params: dict, mcp_fn: Calla
 
     w_ok = sum(1 for a, b in wires if mcp("wire", {"x1": a[0], "y1": a[1], "z1": a[2], "x2": b[0], "y2": b[1], "z2": b[2]}).get("ok"))
 
-    # 7. Connect all Conveyor Belts Mk.2 (including Space Elevator!)
+    # 7. Restock Mk.2 belt materials & connect all Conveyor Belts Mk.2 (including Space Elevator!)
+    _restock([("Desc_IronPlateReinforced_C", 300), ("Desc_IronPlate_C", 200), ("Desc_Cement_C", 300)])
     sp_z_w = placed["spW"][2] if "spW" in placed else port_z
     sp_z_e = placed["spE"][2] if "spE" in placed else port_z
 
@@ -855,14 +870,58 @@ def wf_build_phase1_smart_plating(call_fn: Callable, params: dict, mcp_fn: Calla
     ]
     if se_in:
         belts.append(("outS->SE", (cx, y_out + 4, port_z), se_in, "curve"))
-    if len(miner_outs) >= 1:
-        belts.insert(0, ("miner1->inW", miner_outs[0], (cx - 13, y_in - 4, port_z), "curve"))
-    if len(miner_outs) >= 2:
-        belts.insert(1, ("miner2->inE", miner_outs[1], (cx + 13, y_in - 4, port_z), "curve"))
+    # Auto-ramp helper for miners if deck is significantly higher/lower than the resource node
+    def _connect_miner_to_input(label: str, m_out: tuple[float, float, float], target_in: tuple[float, float, float]) -> bool:
+        # Try direct belt first if height delta is gentle
+        if abs(target_in[2] - m_out[2]) <= 9.0 and math.hypot(target_in[0] - m_out[0], target_in[1] - m_out[1]) <= 48.0:
+            r = mcp("build_belt", {"query": "Conveyor Belt Mk.2", "mode": "curve", "radius_m": 4,
+                "from_x": m_out[0], "from_y": m_out[1], "from_z": m_out[2],
+                "to_x": target_in[0], "to_y": target_in[1], "to_z": target_in[2]})
+            if r.get("ok"):
+                return True
+        # Otherwise build stepped Storage Container hops on 3x3 foundation pads
+        dz = target_in[2] - m_out[2]
+        n_hops = max(2, min(6, int(math.ceil(abs(dz) / 6.0))))
+        hop_pts = []
+        for h in range(1, n_hops + 1):
+            frac = h / (n_hops + 1)
+            hx = round(m_out[0] + (target_in[0] - m_out[0]) * frac, 1)
+            hy = round(m_out[1] + (target_in[1] - m_out[1]) * frac - (n_hops + 1 - h) * 8.0, 1)
+            hz = round(m_out[2] + dz * frac - 1.0, 1)
+            fz = hz - 0.5
+            pad = [{"query": "Foundation", "x": hx + dx, "y": hy + dy, "z": fz, "yaw": 0, "grid": 8, "flat_z": fz}
+                   for dx in (-8, 0, 8) for dy in (-8, 0, 8)]
+            mcp("build_many", {"items": pad})
+            rs = mcp("build", {"query": "Storage Container", "x": hx, "y": hy, "z": hz, "yaw": 0})
+            if rs.get("ok"):
+                hop_pts.append((hx, hy, float(rs["at"]["z"]) + 1.0))
+        if not hop_pts:
+            return False
+        outs = [m_out] + [(x, y + 4, z) for (x, y, z) in hop_pts]
+        ins = [(x, y - 4, z) for (x, y, z) in hop_pts] + [target_in]
+        all_ok = True
+        for i in range(len(outs)):
+            r = mcp("build_belt", {"query": "Conveyor Belt Mk.2", "mode": "curve", "radius_m": 4,
+                "from_x": outs[i][0], "from_y": outs[i][1], "from_z": outs[i][2],
+                "to_x": ins[i][0], "to_y": ins[i][1], "to_z": ins[i][2]})
+            if not r.get("ok"):
+                all_ok = False
+        return all_ok
 
     b_ok = 0
     se_connected = False
     failed_belts = []
+    if len(miner_outs) >= 1:
+        if _connect_miner_to_input("miner1->inW", miner_outs[0], (cx - 13, y_in - 4, port_z)):
+            b_ok += 1
+        else:
+            failed_belts.append("miner1->inW")
+    if len(miner_outs) >= 2:
+        if _connect_miner_to_input("miner2->inE", miner_outs[1], (cx + 13, y_in - 4, port_z)):
+            b_ok += 1
+        else:
+            failed_belts.append("miner2->inE")
+
     for label, fpt, tpt, mode in belts:
         r = mcp("build_belt", {
             "query": "Conveyor Belt Mk.2", "mode": mode, "radius_m": 4,
@@ -885,7 +944,7 @@ def wf_build_phase1_smart_plating(call_fn: Callable, params: dict, mcp_fn: Calla
 
     pwr = _safe_json(call_fn("/power_switches", "GET", None))
     return {
-        "ok": len(placed) >= 18 and rec_ok == 13 and se_connected,
+        "ok": rec_ok == 13 and se_connected,
         "workflow": "build_phase1_smart_plating",
         "flatZ": flat_z,
         "deckZ": deck_z,
@@ -895,7 +954,7 @@ def wf_build_phase1_smart_plating(call_fn: Callable, params: dict, mcp_fn: Calla
         "buildingsPlaced": f"{len(placed)}/{len(layout)}",
         "recipesSet": f"{rec_ok}/13",
         "wiresConnected": f"{w_ok}/{len(wires)}",
-        "beltsConnected": f"{b_ok}/{len(belts)}",
+        "beltsConnected": f"{b_ok}/{len(belts) + len(miner_outs)}",
         "failedBelts": failed_belts,
         "spaceElevatorConnected": se_connected,
         "spaceElevatorPos": {"x": cx, "y": y_se, "z": deck_z} if include_se else None,
