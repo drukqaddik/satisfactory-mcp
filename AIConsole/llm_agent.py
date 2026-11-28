@@ -20,7 +20,7 @@ import sys
 import urllib.error
 import urllib.request
 
-from mcp_server import TOOLS, dispatch_tool
+from mcp_server import COMPACT_MODE, COMPACT_TOOL_NAMES, TOOLS, dispatch_tool
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -35,7 +35,8 @@ def load_system_prompt() -> str:
     return "You are an expert Satisfactory factory engineer controlling the game via AIConsole tools. All coordinates are in meters."
 
 
-def openai_tools() -> list[dict]:
+def openai_tools(compact: bool = COMPACT_MODE) -> list[dict]:
+    selected = [t for t in TOOLS if t["name"] in COMPACT_TOOL_NAMES] if compact else TOOLS
     return [
         {
             "type": "function",
@@ -45,11 +46,11 @@ def openai_tools() -> list[dict]:
                 "parameters": t["inputSchema"],
             },
         }
-        for t in TOOLS
+        for t in selected
     ]
 
 
-def chat_completion(base_url: str, api_key: str, model: str, messages: list[dict], tools: list[dict]) -> dict:
+def chat_completion(base_url: str, api_key: str, model: str, messages: list[dict], tools: list[dict], no_think: bool = False) -> dict:
     url = base_url.rstrip("/") + "/chat/completions"
     payload = {
         "model": model,
@@ -57,6 +58,9 @@ def chat_completion(base_url: str, api_key: str, model: str, messages: list[dict
         "tools": tools,
         "tool_choice": "auto",
     }
+    if no_think:
+        payload["think"] = False
+        payload["reasoning_effort"] = "none"
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -69,9 +73,9 @@ def chat_completion(base_url: str, api_key: str, model: str, messages: list[dict
         raise RuntimeError(f"LLM API HTTP {e.code}: {body}") from e
 
 
-def run_turn(base_url: str, api_key: str, model: str, messages: list[dict], tools: list[dict], max_steps: int) -> str:
+def run_turn(base_url: str, api_key: str, model: str, messages: list[dict], tools: list[dict], max_steps: int, no_think: bool = False) -> str:
     for _ in range(max_steps):
-        resp = chat_completion(base_url, api_key, model, messages, tools)
+        resp = chat_completion(base_url, api_key, model, messages, tools, no_think=no_think)
         choice = (resp.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
         messages.append(msg)
@@ -105,15 +109,17 @@ def main() -> None:
     parser.add_argument("--api-key", default=os.environ.get("LLM_API_KEY", "ollama"),
                         help="API key (not required for local Ollama/LM Studio)")
     parser.add_argument("--max-steps", type=int, default=12, help="Max tool-call rounds per user turn")
+    parser.add_argument("--compact", action="store_true", default=COMPACT_MODE, help="Expose only the 6 core factory-building tools (best for 4B-14B local models)")
+    parser.add_argument("--no-think", action="store_true", help="Disable reasoning/thinking tokens (prevents Qwen3 thinking loops on small local models)")
     parser.add_argument("prompt", nargs="*", help="Optional one-shot prompt; omit for interactive chat")
     args = parser.parse_args()
 
-    tools = openai_tools()
+    tools = openai_tools(compact=args.compact)
     messages = [{"role": "system", "content": load_system_prompt()}]
 
     if args.prompt:
         messages.append({"role": "user", "content": " ".join(args.prompt)})
-        print(run_turn(args.base_url, args.api_key, args.model, messages, tools, args.max_steps))
+        print(run_turn(args.base_url, args.api_key, args.model, messages, tools, args.max_steps, no_think=args.no_think))
         return
 
     print(f"Satisfactory AI Console Agent ({args.model} @ {args.base_url}) — type 'exit' to quit.")
@@ -127,7 +133,7 @@ def main() -> None:
             break
         messages.append({"role": "user", "content": user_input})
         try:
-            reply = run_turn(args.base_url, args.api_key, args.model, messages, tools, args.max_steps)
+            reply = run_turn(args.base_url, args.api_key, args.model, messages, tools, args.max_steps, no_think=args.no_think)
             print(f"\nAI> {reply}")
         except Exception as e:
             print(f"\n[error] {e}", file=sys.stderr)

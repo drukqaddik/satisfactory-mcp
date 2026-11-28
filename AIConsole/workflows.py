@@ -453,9 +453,11 @@ def wf_mine_to_factory(call_fn: Callable, params: dict, mcp_fn: Callable | None 
             "overclockResult": oc_res,
         })
 
-    # --- STEP 6: Wire Power sequentially ---
+    # --- STEP 6: Wire Power sequentially (try Power Pole Mk.2, auto-fallback to Mk.1 for early game!) ---
     if wire_power:
-        pole_res = mcp("build", {"query": "Power Pole Mk.2", "x": pole_x, "y": pole_y, "z": pole_z, "yaw": 0, "flat_z": pad_z})
+        pole_res = mcp("build", {"query": "Power Pole Mk.2", "x": pole_x, "y": pole_y, "z": pole_z, "yaw": 0})
+        if not pole_res.get("ok"):
+            pole_res = mcp("build", {"query": "Power Pole Mk.1", "x": pole_x, "y": pole_y, "z": pole_z, "yaw": 0})
         wired = 0
         if mcp("wire", {"x1": pole_x, "y1": pole_y, "z1": pole_z, "x2": mx, "y2": my, "z2": mz}).get("ok"):
             wired += 1
@@ -586,11 +588,11 @@ def wf_build_power_plant(call_fn: Callable, params: dict, mcp_fn: Callable | Non
                     "action": "add", "item": "Desc_Biofuel_C", "count": fuel_count, "inventory_index": 1,
                 })
 
-    # 3. Place Power Poles Mk.1 (1 pole per 2 burners) & wire into a single chain
+    # 3. Place Power Poles Mk.1 (1 pole per 2 burners, offset +10m East to clear burner hitboxes)
     poles = []
     for p_idx in range(0, len(gens), 2):
         py = round(y + p_idx * 10.0 + 5.0, 1)
-        px = round(x + 8.0, 1)
+        px = round(x + 10.0, 1)
         r = mcp("build", {"query": "Power Pole Mk.1", "x": px, "y": py, "z": deck_z, "yaw": 0})
         if r.get("ok"):
             poles.append((px, py, float(r["at"]["z"])))

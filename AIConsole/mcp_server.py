@@ -463,7 +463,14 @@ def dispatch_tool(name: str, raw_args) -> str:
     args = _coerce_dict(raw_args)
 
     if name == "smart_workflow":
-        wf_name = str(args.get("workflow", "world_snapshot"))
+        wf_name = str(args.get("workflow", "")).strip()
+        if not wf_name:
+            return json.dumps({
+                "ok": False,
+                "error": "Missing required 'workflow' parameter for smart_workflow.",
+                "availableWorkflows": list(WORKFLOWS.keys()),
+                "hint": "Did you mean progression_and_research, factory_control, or safe_build?",
+            })
         wf_params = _merge_spatial(args)
         if wf_name in ("survey_resources", "build_power_plant", "diagnose_area") and not ("x" in wf_params and "y" in wf_params):
             pos = _get_player_pos()
