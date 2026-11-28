@@ -22,6 +22,8 @@ _HTTP_LOCK = threading.Lock()
 
 BASE_URL = os.environ.get("AI_CONSOLE_URL", "http://127.0.0.1:8897").rstrip("/")
 MAX_RESPONSE_CHARS = int(os.environ.get("AI_CONSOLE_MAX_CHARS", "16000"))
+COMPACT_MODE = os.environ.get("AI_CONSOLE_COMPACT", "0").strip().lower() in ("1", "true", "yes")
+COMPACT_TOOL_NAMES = {"smart_workflow", "safe_build", "factory_control", "progression_and_research", "inventory_and_depot", "build_logistics"}
 
 KNOWN_PATHS = [
     "/help", "/set_recipe", "/blueprints", "/blueprint/create", "/blueprint/place",
@@ -633,7 +635,8 @@ def handle_request(msg: dict) -> None:
     elif method == "ping":
         send_msg({"jsonrpc": "2.0", "id": req_id, "result": {}})
     elif method == "tools/list":
-        send_msg({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+        active_tools = [t for t in TOOLS if t["name"] in COMPACT_TOOL_NAMES] if COMPACT_MODE else TOOLS
+        send_msg({"jsonrpc": "2.0", "id": req_id, "result": {"tools": active_tools}})
     elif method == "tools/call":
         name = params.get("name", "")
         text = dispatch_tool(name, params.get("arguments") or {})
