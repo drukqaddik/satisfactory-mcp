@@ -23,7 +23,10 @@ _HTTP_LOCK = threading.Lock()
 BASE_URL = os.environ.get("AI_CONSOLE_URL", "http://127.0.0.1:8897").rstrip("/")
 MAX_RESPONSE_CHARS = int(os.environ.get("AI_CONSOLE_MAX_CHARS", "16000"))
 COMPACT_MODE = os.environ.get("AI_CONSOLE_COMPACT", "0").strip().lower() in ("1", "true", "yes")
-COMPACT_TOOL_NAMES = {"smart_workflow", "safe_build", "factory_control", "progression_and_research", "inventory_and_depot", "build_logistics"}
+COMPACT_TOOL_NAMES = {
+    "world_snapshot", "survey_resources", "build_power_plant", "mine_to_factory",
+    "diagnose_area", "safe_build", "factory_control", "progression_and_research",
+}
 
 KNOWN_PATHS = [
     "/help", "/set_recipe", "/blueprints", "/blueprint/create", "/blueprint/place",
@@ -56,8 +59,72 @@ SPATIAL_PATHS = {
     "/creatures",
 }
 
-# 15 clean, domain-grouped tools with explicit enums and forgiving params.
+# Flat, zero-nesting workflow tools (best for 4B-8B local models on blind prompts!)
+# plus domain-grouped tools for all 69 AIConsole endpoints.
 TOOLS = [
+    {
+        "name": "world_snapshot",
+        "description": "Inspect the live Satisfactory save in one call: player position, power grids, trains, and Space Elevator game phase.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "survey_resources",
+        "description": "Find the nearest resource nodes (Iron, Copper, Coal, Limestone, etc.) and recommend a flat_z elevation for building.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "resource": {"type": "string", "description": "Resource name, e.g. 'Iron', 'Copper', 'Coal', 'Limestone'."},
+                "radius_m": {"type": "number", "description": "Search radius in meters (default 500)."},
+            },
+            "required": ["resource"],
+        },
+    },
+    {
+        "name": "build_power_plant",
+        "description": "Build a flat foundation pad, place and fuel Biomass Burners with Solid Biofuel, and wire them to Power Poles.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number", "description": "X coordinate in meters."},
+                "y": {"type": "number", "description": "Y coordinate in meters."},
+                "z": {"type": "number", "description": "Z coordinate in meters."},
+                "count": {"type": "integer", "description": "Number of Biomass Burners (1-12, default 4)."},
+            },
+            "required": ["x", "y", "z"],
+        },
+    },
+    {
+        "name": "mine_to_factory",
+        "description": "Build a complete automated production line at a resource node: 1) Miner -> 2) Flat foundations & Input Storage -> 3) Factory machines + recipe + power pole -> 4) Output Storage.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number", "description": "Resource node X in meters."},
+                "y": {"type": "number", "description": "Resource node Y in meters."},
+                "z": {"type": "number", "description": "Resource node Z in meters."},
+                "miner_type": {"type": "string", "enum": ["miner_mk1", "miner_mk2", "miner_mk3"], "description": "Miner tier (default miner_mk1)."},
+                "machine": {"type": "string", "enum": ["smelter", "constructor", "assembler", "foundry", "refinery"], "description": "Factory machine type (default smelter)."},
+                "count": {"type": "integer", "description": "Number of machines (1-8, default 2)."},
+                "recipe": {"type": "string", "description": "Recipe product name, e.g. 'Iron Ingot', 'Copper Ingot', 'Iron Plate'."},
+                "belt_mk": {"type": "integer", "description": "Conveyor belt tier 1-6 (default 2)."},
+                "label": {"type": "string", "description": "Optional map marker name."},
+            },
+            "required": ["x", "y", "z", "machine", "recipe"],
+        },
+    },
+    {
+        "name": "diagnose_area",
+        "description": "Audit idle/unpowered machines, mixed belts, and pipe issues around (x, y, z).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "z": {"type": "number"},
+                "radius_m": {"type": "number", "description": "Radius in meters (default 150)."},
+            },
+        },
+    },
     {
         "name": "smart_workflow",
         "description": (
@@ -461,6 +528,17 @@ def _merge_spatial(args: dict) -> dict:
 
 def dispatch_tool(name: str, raw_args) -> str:
     args = _coerce_dict(raw_args)
+
+    # Direct flat workflow tools (zero-nesting, optimal for 4B-8B local models)
+    if name in ("world_snapshot", "survey_resources", "build_power_plant", "mine_to_factory", "diagnose_area"):
+        wf_params = dict(args)
+        if name in ("survey_resources", "build_power_plant", "diagnose_area") and not ("x" in wf_params and "y" in wf_params):
+            pos = _get_player_pos()
+            if pos is not None:
+                wf_params.setdefault("x", round(pos[0], 2))
+                wf_params.setdefault("y", round(pos[1], 2))
+                wf_params.setdefault("z", round(pos[2], 2))
+        return run_workflow(name, raw_http_call, wf_params)
 
     if name == "smart_workflow":
         wf_name = str(args.get("workflow", "")).strip()
