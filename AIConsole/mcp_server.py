@@ -25,7 +25,8 @@ MAX_RESPONSE_CHARS = int(os.environ.get("AI_CONSOLE_MAX_CHARS", "16000"))
 COMPACT_MODE = os.environ.get("AI_CONSOLE_COMPACT", "0").strip().lower() in ("1", "true", "yes")
 COMPACT_TOOL_NAMES = {
     "world_snapshot", "survey_resources", "build_power_plant", "mine_to_factory",
-    "diagnose_area", "safe_build", "factory_control", "progression_and_research",
+    "build_phase1_smart_plating", "diagnose_area", "safe_build", "factory_control",
+    "progression_and_research",
 }
 
 KNOWN_PATHS = [
@@ -110,6 +111,20 @@ TOOLS = [
                 "label": {"type": "string", "description": "Optional map marker name."},
             },
             "required": ["x", "y", "z", "machine", "recipe"],
+        },
+    },
+    {
+        "name": "build_phase1_smart_plating",
+        "description": "Build a complete automated Phase 1 Smart Plating factory near Iron Ore nodes (flat concrete deck, 8 fueled Biomass Burners, Iron Miners, 4 Smelters, 6 Constructors, Reinforced Iron Plate + Rotor + Smart Plating Assemblers, Output Storage, and Space Elevator belted in).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number", "description": "Iron node center X in meters."},
+                "y": {"type": "number", "description": "Iron node center Y in meters."},
+                "z": {"type": "number", "description": "Iron node center Z in meters."},
+                "boost": {"type": "number", "description": "Production boost multiplier 1.0-2.0 (default 2.0)."},
+            },
+            "required": ["x", "y", "z"],
         },
     },
     {
@@ -530,9 +545,9 @@ def dispatch_tool(name: str, raw_args) -> str:
     args = _coerce_dict(raw_args)
 
     # Direct flat workflow tools (zero-nesting, optimal for 4B-8B local models)
-    if name in ("world_snapshot", "survey_resources", "build_power_plant", "mine_to_factory", "diagnose_area"):
+    if name in ("world_snapshot", "survey_resources", "build_power_plant", "mine_to_factory", "build_phase1_smart_plating", "diagnose_area"):
         wf_params = dict(args)
-        if name in ("survey_resources", "build_power_plant", "diagnose_area") and not ("x" in wf_params and "y" in wf_params):
+        if name in ("survey_resources", "build_power_plant", "build_phase1_smart_plating", "diagnose_area") and not ("x" in wf_params and "y" in wf_params):
             pos = _get_player_pos()
             if pos is not None:
                 wf_params.setdefault("x", round(pos[0], 2))

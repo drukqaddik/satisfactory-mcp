@@ -627,11 +627,288 @@ def wf_build_power_plant(call_fn: Callable, params: dict, mcp_fn: Callable | Non
     }
 
 
+def wf_build_phase1_smart_plating(call_fn: Callable, params: dict, mcp_fn: Callable | None = None) -> dict:
+    """
+    Complete, crash-safe, 100% authentic Phase 1 Smart Plating factory + Space Elevator loader:
+      1) Survey ground elevation South of (x, y) and lay a flat 1m concrete deck
+      2) Build & fuel 8x Biomass Burners (240 MW) along West edge
+      3) Snap Miner Mk.1 onto the nearest 1-2 unobstructed Iron Ore nodes
+      4) Place Input Storages -> Splitters -> 4 Smelters -> 6 Constructors -> aRIP + aRotor -> aSP -> Output Storage -> Space Elevator
+      5) Set all 13 recipes via crash-safe AIConsole /set_recipe (+ optional 2.0x boost)
+      6) Wire all Burners, Miners, and 13 production machines into one unified power grid
+      7) Connect all Conveyor Belts Mk.2 straight into the Space Elevator's North input port
+    """
+    mcp = mcp_fn or default_mcp_call
+    cx = round(float(params.get("x", 0.0)), 1)
+    cy = round(float(params.get("y", 0.0)), 1)
+    cz = round(float(params.get("z", 0.0)), 1)
+    boost = float(params.get("boost", 2.0))
+    include_se = bool(params.get("include_space_elevator", True))
+
+    # 0. Survey terrain South of (cx, cy) so the entire deck clears all hills
+    deck_y0 = round(cy + 36.0, 1)
+    sample_zs = [cz]
+    for dy in range(0, 200, 32):
+        for dx in (-40, -16, 0, 16, 32):
+            g = mcp("get_ground_z", {"x": cx + dx, "y": deck_y0 + dy})
+            if "groundZ_m" in g:
+                sample_zs.append(float(g["groundZ_m"]))
+    flat_z = float(params.get("flat_z", math.ceil(max(sample_zs)) + 2))
+    deck_z = round(flat_z + 0.5, 2)
+    port_z = round(deck_z + 1.0, 2)
+
+    # Clear foliage over build area
+    call_fn("/clear_foliage", "POST", {"x": cx, "y": deck_y0 + 90.0, "z": flat_z, "radius_m": 140})
+
+    # 1. Lay flat 1m concrete deck FIRST (x in [cx-44..cx+36], y in [deck_y0-8..deck_y0+188])
+    tiles = []
+    for y in range(int(deck_y0) - 8, int(deck_y0) + 192, 8):
+        for x in range(int(cx) - 44, int(cx) + 40, 8):
+            tiles.append({"query": "Foundation", "x": x, "y": y, "z": flat_z, "yaw": 0, "grid": 8, "flat_z": flat_z})
+    built_f = 0
+    for i in range(0, len(tiles), 40):
+        r = mcp("build_many", {"items": tiles[i:i+40]})
+        built_f += int(r.get("built", 0))
+
+    # 2. Snap Miner Mk.1 onto up to 2 nearest unobstructed Iron nodes
+    nodes_res = mcp("get_resource_nodes", {"near_x": cx, "near_y": cy, "near_z": cz, "radius_m": 250, "resource": "Iron"})
+    cand_nodes = sorted(
+        nodes_res.get("nodes") or [],
+        key=lambda n: math.hypot(float(n["x"]) - cx, float(n["y"]) - cy),
+    )
+    miners = []
+    for nd in cand_nodes:
+        if len(miners) >= 2:
+            break
+        nx, ny, nz = float(nd["x"]), float(nd["y"]), float(nd["z"])
+        # Skip if too close to an already-placed miner
+        if any(math.hypot(nx - m["x"], ny - m["y"]) < 10.0 for m in miners):
+            continue
+        rm = _safe_json(call_fn("/build_extractor", "POST", {
+            "type": "miner_mk1", "x": nx, "y": ny, "z": nz, "yaw": 90, "search_radius_m": 12,
+        }))
+        if rm.get("ok"):
+            miners.append({"x": float(rm["x"]), "y": float(rm["y"]), "z": float(rm["z"])})
+        else:
+            # Check if a Miner Mk.1 is ALREADY sitting on this node!
+            ms_chk = mcp("get_machine_status", {"near_x": nx, "near_y": ny, "near_z": nz, "radius_m": 10})
+            for m in ms_chk.get("machines", []):
+                if "Miner" in m.get("class", ""):
+                    if not any(math.hypot(m["x"] - pm["x"], m["y"] - pm["y"]) < 10.0 for pm in miners):
+                        miners.append({"x": float(m["x"]), "y": float(m["y"]), "z": float(m["z"])})
+                        break
+
+    # 3. Build & fuel 8x Biomass Burners (240 MW) along West edge (x = cx - 36)
+    gens = []
+    gx = round(cx - 36.0, 1)
+    for idx in range(8):
+        gy = round(deck_y0 + 12.0 + idx * 10.0, 1)
+        r = mcp("build", {"query": "Biomass Burner", "x": gx, "y": gy, "z": deck_z, "yaw": 0})
+        if r.get("ok"):
+            az = float(r["at"]["z"])
+            gens.append((gx, gy, az))
+            call_fn("/transfer_inventory", "POST", {
+                "x": gx, "y": gy, "z": az, "radius_m": 3.0,
+                "action": "add", "item": "Desc_Biofuel_C", "count": 200, "inventory_index": 1,
+            })
+
+    # 4. Place all factory buildings cleanly on deck_z (South-flowing +Y layout!)
+    # Coordinates relative to (cx, deck_y0)
+    y_in = deck_y0 + 6.0
+    y_sp = deck_y0 + 22.0
+    y_sm = deck_y0 + 38.0
+    y_c1 = deck_y0 + 56.0
+    y_c2 = deck_y0 + 74.0
+    y_a1 = deck_y0 + 94.0
+    y_sp_asm = deck_y0 + 114.0
+    y_out = deck_y0 + 132.0
+    y_se = deck_y0 + 168.0
+
+    layout = [
+        ("inW",     "Storage Container", cx - 13, y_in,     0),
+        ("inE",     "Storage Container", cx + 13, y_in,     0),
+        ("spW",     "Conveyor Splitter", cx - 13, y_sp,     90),
+        ("spE",     "Conveyor Splitter", cx + 13, y_sp,     90),
+        ("sW1",     "Smelter",           cx - 20, y_sm,     0),
+        ("sW2",     "Smelter",           cx - 6,  y_sm,     0),
+        ("sE1",     "Smelter",           cx + 6,  y_sm,     0),
+        ("sE2",     "Smelter",           cx + 20, y_sm,     0),
+        ("cPlate",  "Constructor",       cx - 20, y_c1,     0),
+        ("cRodW",   "Constructor",       cx - 6,  y_c1,     0),
+        ("cRodE1",  "Constructor",       cx + 6,  y_c1,     0),
+        ("cRodE2",  "Constructor",       cx + 20, y_c1,     0),
+        ("cScrewW", "Constructor",       cx - 6,  y_c2,     0),
+        ("cScrewE", "Constructor",       cx + 20, y_c2,     0),
+        ("aRIP",    "Assembler",         cx - 13, y_a1,     0),
+        ("aRotor",  "Assembler",         cx + 13, y_a1,     0),
+        ("aSP",     "Assembler",         cx,      y_sp_asm, 0),
+        ("outS",    "Storage Container", cx,      y_out,    0),
+    ]
+    if include_se:
+        layout.append(("SE", "Space Elevator", cx, y_se, 0))
+
+    placed = {}
+    for name, q, bx, by, yaw in layout:
+        r = mcp("build", {"query": q, "x": bx, "y": by, "z": deck_z, "yaw": yaw})
+        if r.get("ok"):
+            placed[name] = (bx, by, float(r["at"]["z"]))
+
+    # 5. Set all 13 recipes via crash-safe AIConsole /set_recipe + production boost
+    recipe_map = [
+        (cx - 20, y_sm, "Iron Ingot"), (cx - 6, y_sm, "Iron Ingot"),
+        (cx + 6, y_sm, "Iron Ingot"), (cx + 20, y_sm, "Iron Ingot"),
+        (cx - 20, y_c1, "Iron Plate"), (cx - 6, y_c1, "Iron Rod"),
+        (cx + 6, y_c1, "Iron Rod"), (cx + 20, y_c1, "Iron Rod"),
+        (cx - 6, y_c2, "Screw"), (cx + 20, y_c2, "Screw"),
+        (cx - 13, y_a1, "Reinforced Iron Plate"), (cx + 13, y_a1, "Rotor"),
+        (cx, y_sp_asm, "Smart Plating"),
+    ]
+    rec_ok = 0
+    for rx, ry, rec in recipe_map:
+        rr = _safe_json(call_fn("/set_recipe", "POST", {"recipe": rec, "x": rx, "y": ry, "z": deck_z, "radius_m": 4}))
+        if int(rr.get("updated", 0)) > 0:
+            rec_ok += 1
+    if boost > 1.0:
+        call_fn("/set_production_boost", "POST", {"x": cx, "y": y_c1, "z": deck_z, "radius_m": 80, "boost": min(2.0, boost)})
+
+    # 6. Build Power Poles Mk.1 (clean 4-socket tree) & wire all burners + 13 machines + miners
+    pole_defs = {
+        "pg0": (gx + 10, deck_y0 + 17), "pg1": (gx + 10, deck_y0 + 37),
+        "pg2": (gx + 10, deck_y0 + 57), "pg3": (gx + 10, deck_y0 + 77),
+        "pm0": (cx, deck_y0 - 2),
+        "pf0": (cx - 13, y_sm + 8), "pf1": (cx + 13, y_sm + 8),
+        "pf2": (cx - 13, y_c1 + 8), "pf3": (cx + 13, y_c1 + 8),
+        "pf4": (cx, y_c2 + 8), "pf5": (cx, y_a1 + 8), "pf6": (cx, y_sp_asm + 8),
+    }
+    P = {}
+    for k, (px, py) in pole_defs.items():
+        r = mcp("build", {"query": "Power Pole Mk.1", "x": px, "y": py, "z": deck_z, "yaw": 0})
+        if r.get("ok"):
+            P[k] = (px, py, float(r["at"]["z"]))
+
+    wires = []
+    if len(gens) >= 8 and all(k in P for k in pole_defs):
+        wires = [
+            (P["pg0"], gens[0]), (P["pg0"], gens[1]), (P["pg0"], P["pg1"]), (P["pg0"], P["pm0"]),
+            (P["pg1"], gens[2]), (P["pg1"], gens[3]), (P["pg1"], P["pg2"]),
+            (P["pg2"], gens[4]), (P["pg2"], gens[5]), (P["pg2"], P["pg3"]),
+            (P["pg3"], gens[6]), (P["pg3"], gens[7]),
+            (P["pm0"], P["pf0"]),
+            (P["pf0"], (cx - 20, y_sm, deck_z)), (P["pf0"], (cx - 6, y_sm, deck_z)), (P["pf0"], P["pf1"]),
+            (P["pf1"], (cx + 6, y_sm, deck_z)), (P["pf1"], (cx + 20, y_sm, deck_z)), (P["pf1"], P["pf2"]),
+            (P["pf2"], (cx - 20, y_c1, deck_z)), (P["pf2"], (cx - 6, y_c1, deck_z)), (P["pf2"], P["pf3"]),
+            (P["pf3"], (cx + 6, y_c1, deck_z)), (P["pf3"], (cx + 20, y_c1, deck_z)), (P["pf3"], P["pf4"]),
+            (P["pf4"], (cx - 6, y_c2, deck_z)), (P["pf4"], (cx + 20, y_c2, deck_z)), (P["pf4"], P["pf5"]),
+            (P["pf5"], (cx - 13, y_a1, deck_z)), (P["pf5"], (cx + 13, y_a1, deck_z)), (P["pf5"], P["pf6"]),
+            (P["pf6"], (cx, y_sp_asm, deck_z)),
+        ]
+    # Wire miners via exact powerSockets
+    miner_outs = []
+    for m in miners:
+        ms_m = mcp("get_machine_status", {"near_x": m["x"], "near_y": m["y"], "near_z": m["z"], "radius_m": 12})
+        for mc in ms_m.get("machines", []):
+            if "Miner" in mc.get("class", ""):
+                ps = (mc.get("powerSockets") or [{}])[0]
+                if ps and "pm0" in P:
+                    wires.append((P["pm0"], (ps["px"], ps["py"], ps["pz"])))
+                outs = [c for c in mc.get("connections", []) if c["dir"] == "out"]
+                if outs:
+                    miner_outs.append((outs[0]["cx"], outs[0]["cy"], outs[0]["cz"]))
+                break
+
+    w_ok = sum(1 for a, b in wires if mcp("wire", {"x1": a[0], "y1": a[1], "z1": a[2], "x2": b[0], "y2": b[1], "z2": b[2]}).get("ok"))
+
+    # 7. Connect all Conveyor Belts Mk.2 (including Space Elevator!)
+    sp_z_w = placed["spW"][2] if "spW" in placed else port_z
+    sp_z_e = placed["spE"][2] if "spE" in placed else port_z
+
+    # Space Elevator North input port
+    se_in = None
+    if include_se and "SE" in placed:
+        ms_se = mcp("get_machine_status", {"near_x": cx, "near_y": y_se, "near_z": deck_z, "radius_m": 25})
+        for mc in ms_se.get("machines", []):
+            if "SpaceElevator" in mc.get("class", ""):
+                ins = sorted(mc.get("connections", []), key=lambda c: (c["cy"], abs(c["cx"] - cx)))
+                if ins:
+                    se_in = (ins[0]["cx"], ins[0]["cy"], ins[0]["cz"])
+
+    belts = [
+        ("inW->spW",       (cx - 13, y_in + 4, port_z), (cx - 13, y_sp - 2, sp_z_w), "curve"),
+        ("inE->spE",       (cx + 13, y_in + 4, port_z), (cx + 13, y_sp - 2, sp_z_e), "curve"),
+        ("spW->sW1",       (cx - 15, y_sp, sp_z_w),     (cx - 20, y_sm - 3, port_z), "curve"),
+        ("spW->sW2",       (cx - 11, y_sp, sp_z_w),     (cx - 6,  y_sm - 3, port_z), "curve"),
+        ("spE->sE1",       (cx + 11, y_sp, sp_z_e),     (cx + 6,  y_sm - 3, port_z), "curve"),
+        ("spE->sE2",       (cx + 15, y_sp, sp_z_e),     (cx + 20, y_sm - 3, port_z), "curve"),
+        ("sW1->cPlate",    (cx - 20, y_sm + 2, port_z), (cx - 20, y_c1 - 3, port_z), "curve"),
+        ("sW2->cRodW",     (cx - 6,  y_sm + 2, port_z), (cx - 6,  y_c1 - 3, port_z), "curve"),
+        ("sE1->cRodE1",    (cx + 6,  y_sm + 2, port_z), (cx + 6,  y_c1 - 3, port_z), "curve"),
+        ("sE2->cRodE2",    (cx + 20, y_sm + 2, port_z), (cx + 20, y_c1 - 3, port_z), "curve"),
+        ("cRodW->cScrewW", (cx - 6,  y_c1 + 3, port_z), (cx - 6,  y_c2 - 3, port_z), "curve"),
+        ("cRodE2->cScrewE",(cx + 20, y_c1 + 3, port_z), (cx + 20, y_c2 - 3, port_z), "curve"),
+        ("cPlate->aRIP",   (cx - 20, y_c1 + 3, port_z), (cx - 15, y_a1 - 6, port_z), "curve"),
+        ("cScrewW->aRIP",  (cx - 6,  y_c2 + 3, port_z), (cx - 11, y_a1 - 6, port_z), "curve"),
+        ("cRodE1->aRotor", (cx + 6,  y_c1 + 3, port_z), (cx + 11, y_a1 - 6, port_z), "curve"),
+        ("cScrewE->aRotor",(cx + 20, y_c2 + 3, port_z), (cx + 15, y_a1 - 6, port_z), "curve"),
+        ("aRIP->aSP",      (cx - 13, y_a1 + 5, port_z), (cx - 2,  y_sp_asm - 6, port_z), "straight"),
+        ("aRotor->aSP",    (cx + 13, y_a1 + 5, port_z), (cx + 2,  y_sp_asm - 6, port_z), "straight"),
+        ("aSP->outS",      (cx, y_sp_asm + 5, port_z),  (cx, y_out - 4, port_z),     "curve"),
+    ]
+    if se_in:
+        belts.append(("outS->SE", (cx, y_out + 4, port_z), se_in, "curve"))
+    if len(miner_outs) >= 1:
+        belts.insert(0, ("miner1->inW", miner_outs[0], (cx - 13, y_in - 4, port_z), "curve"))
+    if len(miner_outs) >= 2:
+        belts.insert(1, ("miner2->inE", miner_outs[1], (cx + 13, y_in - 4, port_z), "curve"))
+
+    b_ok = 0
+    se_connected = False
+    failed_belts = []
+    for label, fpt, tpt, mode in belts:
+        r = mcp("build_belt", {
+            "query": "Conveyor Belt Mk.2", "mode": mode, "radius_m": 4,
+            "from_x": fpt[0], "from_y": fpt[1], "from_z": fpt[2],
+            "to_x": tpt[0], "to_y": tpt[1], "to_z": tpt[2],
+        })
+        if not r.get("ok"):
+            alt = "straight" if mode == "curve" else "curve"
+            r = mcp("build_belt", {
+                "query": "Conveyor Belt Mk.2", "mode": alt, "radius_m": 4,
+                "from_x": fpt[0], "from_y": fpt[1], "from_z": fpt[2],
+                "to_x": tpt[0], "to_y": tpt[1], "to_z": tpt[2],
+            })
+        if r.get("ok"):
+            b_ok += 1
+            if label == "outS->SE":
+                se_connected = True
+        else:
+            failed_belts.append(label)
+
+    pwr = _safe_json(call_fn("/power_switches", "GET", None))
+    return {
+        "ok": len(placed) >= 18 and rec_ok == 13 and se_connected,
+        "workflow": "build_phase1_smart_plating",
+        "flatZ": flat_z,
+        "deckZ": deck_z,
+        "foundationsBuilt": built_f,
+        "minersFound": len(miners),
+        "burnersBuilt": len(gens),
+        "buildingsPlaced": f"{len(placed)}/{len(layout)}",
+        "recipesSet": f"{rec_ok}/13",
+        "wiresConnected": f"{w_ok}/{len(wires)}",
+        "beltsConnected": f"{b_ok}/{len(belts)}",
+        "failedBelts": failed_belts,
+        "spaceElevatorConnected": se_connected,
+        "spaceElevatorPos": {"x": cx, "y": y_se, "z": deck_z} if include_se else None,
+        "powerGrids": pwr.get("powerGrids") or [],
+    }
+
+
 WORKFLOWS: dict[str, Callable] = {
     "world_snapshot": wf_world_snapshot,
     "diagnose_area": wf_diagnose_area,
     "survey_resources": wf_survey_resources,
     "build_power_plant": wf_build_power_plant,
+    "build_phase1_smart_plating": wf_build_phase1_smart_plating,
     "daylight_screenshot": wf_daylight_screenshot,
     "safe_backup": wf_safe_backup,
     "mine_to_factory": wf_mine_to_factory,
